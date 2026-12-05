@@ -12,7 +12,9 @@ import { getTournamentReactionSeconds, planTournamentFlick } from './rankedGame/
 import type { OpponentSpec, PhysicsEvent } from './rankedGame/types';
 
 const TURN_MS = 30_000;
-const REPLAY_LEAD_MS = 450;
+// Balance the opening exchange without weakening later edge attacks.
+const OPENING_FLICK_MULT = 0.52;
+const ONLINE_REST_HOLD_SECONDS = 0.22;
 const KO_PRESENTATION_MS = 650;
 export const otherSide = (side: OnlineSide): OnlineSide => side === 'p1' ? 'p2' : 'p1';
 
@@ -44,7 +46,6 @@ export class OnlineMatch {
   private starter: OnlineSide = 'p1';
   private roundSeedOffset = 0;
   private extendedRevision?: number;
-  private ranked = false;
   private readonly desk;
   private readonly playerPen;
   private readonly rivalPen;
@@ -90,7 +91,6 @@ export class OnlineMatch {
   }
 
   startAfterIntro(now: number) {
-    this.ranked = true;
     this.startsAt = now + 2500;
     this.state.deadline = this.startsAt + TURN_MS;
   }
@@ -130,10 +130,11 @@ export class OnlineMatch {
     if (turbo) state.surge[side] = 0;
     state.shots++;
     const suddenDeath = 1 + Math.max(0, Math.min(5, state.shots - SUDDEN_DEATH_START_SHOT + 1)) * 0.03;
+    const openingPower = !this.rival && state.shots === 1 ? OPENING_FLICK_MULT : 1;
     this.physics.submitFlick(
       { ...flick, playerId: side, shotId: String(state.revision + 1) },
       turbo ? TURBO_IMPULSE_MULT : 1,
-      suddenDeath
+      suddenDeath * openingPower
     );
 
     const frames: OnlineReplay['frames'] = [recordFrame(this.physics, [])];
@@ -168,7 +169,8 @@ export class OnlineMatch {
       }
       const stop = firstOut
         ? step - firstOutStep >= koWindowSteps + fallSteps
-        : step >= turnSteps || this.physics.getRestDuration() >= REST_HOLD_SECONDS;
+        : step >= turnSteps || this.physics.getRestDuration() >=
+          (this.rival ? REST_HOLD_SECONDS : ONLINE_REST_HOLD_SECONDS);
       if (step % 4 === 0 || stop) {
         const frame = recordFrame(this.physics, events);
         frames.push(frame);
@@ -197,7 +199,7 @@ export class OnlineMatch {
       state.turn = otherSide(side);
     }
 
-    const startAt = Date.now() + (this.ranked ? 75 : REPLAY_LEAD_MS);
+    const startAt = Date.now();
     const endAt = startAt + frames.length * ONLINE_FRAME_MS;
     this.replay = { frames, startAt, endAt, power: flick.normalizedPower, turbo };
     state.deadline = endAt + TURN_MS;

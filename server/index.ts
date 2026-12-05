@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { promisify } from 'node:util';
+import { gzip } from 'node:zlib';
 import express from 'express';
 import type { ErrorRequestHandler, Request, RequestHandler, Response } from 'express';
 import { OnlineMatch, otherSide, parseFlick } from './onlineMatch';
@@ -10,6 +12,7 @@ import { getAuraRank } from './rankedGame/ranking';
 import { createRankedAuth } from './rankedAuth';
 
 const app = express();
+const gzipReplay = promisify(gzip);
 app.disable('x-powered-by');
 const SESSION_IDLE_MS = 45_000;
 const RESULT_RETENTION_MS = 90_000;
@@ -151,6 +154,7 @@ app.use('/api/online', (req, res, next) => {
     res.set('Access-Control-Allow-Origin', origin).vary('Origin');
     res.set('Access-Control-Allow-Headers', 'Authorization, Content-Type');
     res.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+    if (req.method === 'OPTIONS') res.set('Access-Control-Max-Age', '600');
   }
   res.set('Cache-Control', 'no-store');
   if (req.method === 'OPTIONS') {
@@ -308,9 +312,18 @@ async function sendMatchState(session: Session, match: OnlineMatch, side: Online
     },
     result: resultReady ? await competition?.store.rankedResult(meta.id, session.accountId) : undefined,
   } : undefined;
-  res.json({
+  const packet = {
     status: 'matched', side, now, state, ranked, replay: includeReplay ? replay : undefined,
-  } satisfies OnlineStatus);
+  } satisfies OnlineStatus;
+  if (includeReplay) {
+    res.vary('Accept-Encoding');
+    if (req.acceptsEncodings('gzip', 'identity') === 'gzip') {
+      const compressed = await gzipReplay(JSON.stringify(packet), { level: 1 });
+      res.type('application/json').set('Content-Encoding', 'gzip').send(compressed);
+      return;
+    }
+  }
+  res.json(packet);
 }
 
 app.get('/api/online/state', route(async (req, res) => {
@@ -346,7 +359,7 @@ app.post('/api/online/flick', route(async (req, res) => {
   }
   const accepted = session.match.play(session.side, revision, flick, now);
   if (accepted) recordResult(session.match, Date.now())?.catch(reportStoreFailure);
-  if (accepted && session.ranked && req.query.presentation === '1') {
+  if (accepted && req.query.presentation === '1') {
     await sendMatchState(session, session.match, session.side, req, res);
     return;
   }
