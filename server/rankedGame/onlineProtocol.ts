@@ -2,11 +2,12 @@ import type { FlickCommand, PhysicsEvent, PhysicsSnapshot } from './types';
 import type { RankedHistoryEntry } from './ranking';
 
 export type OnlineSide = 'p1' | 'p2';
-export type DuelMode = 'guest' | 'ranked';
+export type DuelMode = 'guest' | 'ranked' | 'room';
 export type OnlineFlick = Pick<FlickCommand, 'aimRadians' | 'gripOffset01' | 'normalizedPower'>;
 
 export const ONLINE_DESK = 'school_oak';
 export const ONLINE_PEN = 'classic_ballpoint';
+export const OPENING_FLICK_MULT = 0.52;
 export const ONLINE_FRAME_MS = 1000 / 30;
 
 export interface OnlineReplay {
@@ -42,7 +43,8 @@ export type OnlineStatus =
         id: string;
         startsAt: number;
         practice?: boolean;
-        players: Record<OnlineSide, { displayName: string; rating: number; penId?: string }>;
+        privateGame?: boolean;
+        players: Record<OnlineSide, { displayName: string; rating: number; penId?: string; character?: string }>;
         result?: RankedHistoryEntry;
       };
     };

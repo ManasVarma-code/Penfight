@@ -11,6 +11,10 @@ import { getOpponentByIndex, PENS } from './rankedGame/content';
 import { getAuraRank } from './rankedGame/ranking';
 import { createRankedAuth } from './rankedAuth';
 
+import { roomAction, seat, cleanupRooms } from './rooms';
+import { LobbyError } from './social';
+import { regions } from './rankedGame/social';
+
 const app = express();
 const gzipReplay = promisify(gzip);
 app.disable('x-powered-by');
@@ -26,11 +30,15 @@ const allowedOrigins = new Set(
 interface Session {
   token: string;
   seen: number;
+  privateCode?: string;
+  cancelSeat?: () => void;
+  waiting?: () => boolean;
   side?: OnlineSide;
   match?: OnlineMatch;
   accountId?: string;
-  ranked?: { rating: number; displayName: string; penId: string };
+  ranked?: { rating: number; displayName: string; penId: string; character?: string };
 }
+const privateGames = new WeakMap<OnlineMatch,(firstWon:boolean)=>void>();
 const sessions = new Map<string, Session>();
 const queue = new Set<Session>();
 const rankedQueue = new Set<Session>();
@@ -97,6 +105,7 @@ function pairRankedSessions(first: Session, second: Session, practice: boolean) 
 function recordResult(match: OnlineMatch, now: number): Promise<unknown> | undefined {
   const meta = authenticatedMatches.get(match);
   const winner = match.state.winner;
+  if(winner) privateGames.get(match)?.(winner==='p1');
   if (!competition || !meta || !winner) return;
   if ('practice' in meta && meta.practice) return;
   const recorded = recordedMatches.get(match);
@@ -119,6 +128,7 @@ function recordResult(match: OnlineMatch, now: number): Promise<unknown> | undef
 function reportStoreFailure() { console.error('Ranked storage operation failed.'); }
 
 function closeSession(session: Session, now: number) {
+  session.cancelSeat?.();
   queue.delete(session);
   rankedQueue.delete(session);
   sessions.delete(session.token);
@@ -129,8 +139,13 @@ function closeSession(session: Session, now: number) {
 }
 
 function collectExpired(now: number) {
+  cleanupRooms(now);
   for (const session of sessions.values()) {
     const match = session.match;
+    if (!match && session.waiting && !session.waiting()) {
+      closeSession(session,now);
+      continue;
+    }
     if (match && (!session.ranked || match.state.turn === session.side)) {
       if (session.ranked) match.allowReconnect(now, session.seen);
       match.expireTurn(now);
@@ -201,6 +216,27 @@ app.post(['/api/online/auth/google', '/api/online/auth/google/check'], (_req, re
 app.get(['/api/online/auth/google/start/:launch', '/api/online/auth/google/callback'],
   (_req, res) => { res.sendStatus(503); });
 
+const socialLimits=new Map<string,{until:number;count:number}>();
+app.post('/api/online/social',route(async(req,res)=>{
+  const identity=await competition?.verifyIdentity(req.get('Authorization'));
+  if(!competition||!identity){res.sendStatus(competition?401:503);return;}
+  const {action='view',value=''}=req.body??{};
+  if(typeof value!=='string'||value.length>64||!['view','add','remove','region','create','join','invite','decline','leave'].includes(action)){
+    res.sendStatus(400);return;
+  }
+  const now=Date.now();
+  const limit=socialLimits.get(identity.id);
+  if(limit&&limit.until>now){
+    if(++limit.count>60){res.sendStatus(429);return;}
+  } else {
+    for(const [id,l] of socialLimits)if(l.until<=now)socialLimits.delete(id);
+    socialLimits.set(identity.id,{count:1,until:now+60000});
+  }
+  const profile=await competition.store.open(identity);
+  const view=await competition.store.social(identity.id,action,value);
+  res.json(roomAction(view,profile.displayName,action,value));
+}));
+
 app.post('/api/online/join', route(async (req, res) => {
   const now = Date.now();
   collectExpired(now);
@@ -209,12 +245,12 @@ app.post('/api/online/join', route(async (req, res) => {
     return;
   }
   const mode = req.body?.mode ?? 'guest';
-  if (mode !== 'guest' && mode !== 'ranked' && mode !== 'verified_tournament') {
+  if (mode !== 'guest' && mode !== 'ranked' && mode !== 'room' && mode !== 'verified_tournament') {
     res.sendStatus(400);
     return;
   }
   const penId = req.body?.penId;
-  if (mode === 'ranked' && penId !== undefined && !PENS.some(pen => pen.id === penId)) {
+  if ((mode === 'ranked'||mode==='room') && penId !== undefined && !PENS.some(pen => pen.id === penId)) {
     res.sendStatus(400);
     return;
   }
@@ -232,8 +268,11 @@ app.post('/api/online/join', route(async (req, res) => {
       .map(session => recordResult(session.match!, now)));
   }
   const profile = identity && await competition!.store.open(identity);
-  if (mode === 'ranked' && identity && profile && penId && penId !== ONLINE_PEN && !profile.ownedPens.includes(penId)) {
-    const backup = await competition!.store.getOfflineBackup(identity.id);
+  const saved = mode==='room' && identity ? await competition!.store.getOfflineBackup(identity.id) : null;
+  const selected=(saved?.progress.cosmetics as {character?:unknown}|undefined)?.character;
+  const character=typeof selected==='string' && /^[a-z]{1,24}$/.test(selected) ? selected : 'aditi';
+  if ((mode === 'ranked'||mode==='room') && identity && profile && penId && penId !== ONLINE_PEN && !profile.ownedPens.includes(penId)) {
+    const backup = saved ?? await competition!.store.getOfflineBackup(identity.id);
     const unlocked = backup?.progress.unlockedPens;
     if (!Array.isArray(unlocked) || !unlocked.includes(penId)) {
       res.sendStatus(403);
@@ -264,6 +303,28 @@ app.post('/api/online/join', route(async (req, res) => {
     sessions.set(token, player);
     res.status(201).json({ token });
     return;
+  }
+  if(mode==='room' && profile){
+    const id=profile.social?.code;
+    const place=id&&seat(req.body.room,id);
+    if(!place){res.sendStatus(409);return;}
+    player.ranked={character,rating:profile.rating,displayName:profile.displayName,penId:penId??ONLINE_PEN};
+    player.privateCode=id;
+    player.cancelSeat=place.cancel;
+    player.waiting=place.waiting;
+    if(place.opponent){
+      const first=[...sessions.values()].find(s=>s.privateCode===place.opponent&&!s.match);
+      if(!first){res.sendStatus(409);return;}
+      const match=new OnlineMatch(Date.now());
+      match.startAfterIntro(Date.now());
+      first.side='p1';player.side='p2';
+      first.match=player.match=match;
+      rankedPlayers.set(match,{p1:first.ranked!,p2:player.ranked});
+      privateGames.set(match,place.finish);
+      authenticatedMatches.set(match,{id:randomUUID(),p1:first.accountId!,p2:profile.id,practice:true});
+    }
+    sessions.set(token,player);
+    res.status(201).json({token});return;
   }
   sessions.set(token, player);
   if (mode === 'ranked' && profile) {
@@ -305,10 +366,11 @@ async function sendMatchState(session: Session, match: OnlineMatch, side: Online
   const ranked = meta && players && session.accountId ? {
     id: meta.id,
     startsAt: match.startsAt,
+    privateGame: privateGames.has(match) || undefined,
     practice: practice || undefined,
     players: {
-      p1: { displayName: players.p1.displayName, rating: players.p1.rating, penId: players.p1.penId },
-      p2: { displayName: players.p2.displayName, rating: players.p2.rating, penId: players.p2.penId },
+      p1: { displayName: players.p1.displayName, rating: players.p1.rating, penId: players.p1.penId, character: players.p1.character },
+      p2: { displayName: players.p2.displayName, rating: players.p2.rating, penId: players.p2.penId, character: players.p2.character },
     },
     result: resultReady ? await competition?.store.rankedResult(meta.id, session.accountId) : undefined,
   } : undefined;
@@ -380,13 +442,15 @@ app.get('/api/online/leaderboards/:board', route(async (req, res) => {
   const board = req.params.board;
   if (board !== 'ranked' && board !== 'tournament' && board !== 'wealth') { res.sendStatus(404); return; }
   if (!competition) { res.sendStatus(503); return; }
-  res.json({ rows: await competition.store.leaderboard(board) });
+  const region=req.query.region??'';
+  if(typeof region!=='string'||(region!==''&&region!=='India'&&!regions.includes(region))){res.sendStatus(400);return;}
+  res.json({region, rows: await competition.store.leaderboard(board,region) });
 }));
 
 app.get('/api/online/competition/profile', route(async (req, res) => {
   const identity = await competition?.verifyIdentity(req.get('Authorization'));
   if (!competition || !identity) { res.sendStatus(competition ? 401 : 503); return; }
-  const { id: _private, ...profile } = await competition.store.open(identity);
+  const { id: _private, social: _social, ...profile } = await competition.store.open(identity);
   res.json({ ...profile, rank: getRank(profile.rating), division: getAuraRank(profile.rating).label,
     history: await competition.store.rankedHistory(identity.id) });
 }));
@@ -398,6 +462,7 @@ app.post('/api/online/competition/pens/:id', route(async (req, res) => {
 }));
 
 const onlineError: ErrorRequestHandler = (error, _req, res, next) => {
+  if (error instanceof LobbyError) {res.status(409).json({error:error.message});return;}
   if (res.headersSent) { next(error); return; }
   if (error?.status === 400 || error?.status === 413) { res.sendStatus(error.status); return; }
   reportStoreFailure();

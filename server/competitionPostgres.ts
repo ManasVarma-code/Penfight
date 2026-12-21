@@ -1,3 +1,4 @@
+import { contacts, updateSocial } from "./social";
 import { createHash, randomBytes } from 'node:crypto';
 import { Pool, type PoolClient } from 'pg';
 import type { RankedHistoryEntry } from './rankedGame/ranking';
@@ -182,7 +183,25 @@ export class PostgresCompetitionStore {
     });
   }
 
-  async leaderboard(board: Leaderboard) {
+  async social(id:string, action:string, value:string) {
+    return this.transaction(async client=>{
+      const target=action==='remove'||action==='add'?value:'';
+      const {rows}=await client.query<{data:CompetitiveProfile}>(`SELECT data FROM ${schema}.competitors
+        WHERE id=$1 OR ($2<>'' AND data->'social'->>'code'=$2) ORDER BY id FOR UPDATE`,[id,target]);
+      const me=rows.find(row=>row.data.id===id)!.data;
+      const peer=rows.find(row=>row.data.id!==id)?.data;
+      if(!me.social || action!=='view'){
+        updateSocial(me,action,value,peer);
+        await this.put(client,me);
+        if(peer && action==='remove') await this.put(client,peer);
+      }
+      const peers=await client.query<{data:CompetitiveProfile}>(`SELECT data FROM ${schema}.competitors
+        WHERE data->'social'->>'code'=ANY($1::text[]) OR (data->'social'->'links') ? $2`,[me.social!.links,me.social!.code]);
+      return contacts(me,peers.rows.map(row=>row.data));
+    });
+  }
+
+  async leaderboard(board: Leaderboard, region='') {
     const ranked = "(data->>'rankedMatches')::int";
     const clears = "jsonb_array_length(data->'defeated')";
     const lifetime = "(data->>'lifetimeAuraEarned')::bigint";
@@ -190,7 +209,8 @@ export class PostgresCompetitionStore {
     const order = { ranked: "(data->>'rating')::int", tournament: `(data->>'bossClears')::int * 100 + ${clears}`, wealth: lifetime }[board];
     const { rows } = await this.pool.query<{ data: CompetitiveProfile }>(
       `SELECT data FROM ${schema}.competitors WHERE ${filter} > 0
-       ORDER BY ${order} DESC, (data->>'rankedWins')::int DESC, id LIMIT 50`);
+       AND ($1='' OR ($1='India' AND data->'social'->>'region'<>'') OR data->'social'->>'region'=$1)
+       ORDER BY ${order} DESC, (data->>'rankedWins')::int DESC, id LIMIT 50`,[region]);
     return rows.map(row => publicRank(row.data));
   }
 }

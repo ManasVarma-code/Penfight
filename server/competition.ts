@@ -1,3 +1,4 @@
+import { contacts, updateSocial, type Social } from "./social";
 import { createHash, randomBytes, verify, type KeyObject } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { PENS, TOURNAMENT_LADDER } from './rankedGame/content';
@@ -8,6 +9,7 @@ export type Leaderboard = 'ranked' | 'tournament' | 'wealth';
 export interface OfflineBackup { version: number; progress: Record<string, unknown> }
 export interface Identity { id: string; displayName: string; fullName?: string; username?: string }
 export interface CompetitiveProfile extends Identity {
+  social?: Social;
   rating: number;
   peakRating: number;
   rankedWins: number;
@@ -301,7 +303,28 @@ export class CompetitionStore {
     return true;
   }
 
-    leaderboard(board: Leaderboard) {
+  social(id:string, action:string, value:string) {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const me=this.get(id)!;
+      const lookup=this.db.prepare("SELECT data FROM competitors WHERE json_extract(data,'$.social.code')=?");
+      const peer=(action==='add'||action==='remove') ? lookup.get(value) : undefined;
+      const other=peer ? JSON.parse(String(peer.data)) as CompetitiveProfile : undefined;
+      if(!me.social || action!=='view'){
+        updateSocial(me,action,value,other);
+        this.put(me);
+        if(other && action==='remove') this.put(other);
+      }
+      const peers=this.db.prepare(`SELECT data FROM competitors WHERE
+        json_extract(data,'$.social.code') IN (SELECT value FROM json_each(?)) OR
+        EXISTS(SELECT 1 FROM json_each(data,'$.social.links') WHERE value=?)`)
+        .all(JSON.stringify(me.social!.links),me.social!.code);
+      this.db.exec('COMMIT');
+      return contacts(me,peers.map(row=>JSON.parse(String(row.data))));
+    } catch(e) { this.db.exec('ROLLBACK'); throw e; }
+  }
+
+  leaderboard(board: Leaderboard, region='') {
     const ranked = "json_extract(data, '$.rankedMatches')";
     const clears = "json_array_length(data, '$.defeated')";
     const lifetime = "json_extract(data, '$.lifetimeAuraEarned')";
@@ -312,7 +335,8 @@ export class CompetitionStore {
       wealth: lifetime,
     }[board];
     return this.db.prepare(`SELECT data FROM competitors WHERE ${filter} > 0
-      ORDER BY ${order} DESC, json_extract(data, '$.rankedWins') DESC, id LIMIT 50`).all()
+      AND (?='' OR (?='India' AND json_extract(data,'$.social.region')<>'' ) OR json_extract(data,'$.social.region')=?)
+      ORDER BY ${order} DESC, json_extract(data, '$.rankedWins') DESC, id LIMIT 50`).all(region,region,region)
       .map(row => JSON.parse(String(row.data)) as CompetitiveProfile)
       .map(publicRank);
   }
