@@ -96,7 +96,7 @@ export function applyPurchase(player: CompetitiveProfile | undefined, penId: str
   const eligible = penId === 'chunky_marker' ? player.rankedWins >= 25
     : penId === 'vortex_spinner' ? player.rankedWins >= 100 && player.bestStreak >= 10
     : penId === 'gold_fountain' ? getRank(player.rating) === 'Aura Legend' && player.rankedWins >= 250
-    : player.defeated.filter(index => index < 16).length >= pen.requiredTournamentWins;
+    : true;
   if (!eligible) return false;
   player.balance -= pen.unlockCoins;
   player.equippedPen = penId;
