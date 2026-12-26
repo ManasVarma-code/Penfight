@@ -1,3 +1,4 @@
+import { challengeTransactions } from './challengeStorage';
 import { contacts, updateSocial } from "./social";
 import { createHash, randomBytes } from 'node:crypto';
 import { Pool, type PoolClient } from 'pg';
@@ -25,6 +26,8 @@ export class PostgresCompetitionStore {
     });
     this.pool.on('error', () => console.error('Ranked database idle connection failed.'));
   }
+
+  challengeStorage() { return challengeTransactions(this.pool); }
 
   async ready() {
     await this.pool.query(`SELECT 1 FROM ${schema}.competitors LIMIT 1`);

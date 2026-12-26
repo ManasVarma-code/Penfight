@@ -3,11 +3,13 @@ import { promisify } from 'node:util';
 import { gzip } from 'node:zlib';
 import express from 'express';
 import type { ErrorRequestHandler, Request, RequestHandler, Response } from 'express';
+import { botFallbackEnabled, botWaitMs, logQueue, queuePresenceMs, selectOnlineRival } from './onlineFallback';
 import { OnlineMatch, otherSide, parseFlick } from './onlineMatch';
 import { getRank } from './competition';
 import { loadCompetition } from './competitionConfig';
 import { ONLINE_PEN, type OnlineSide, type OnlineStatus } from '../src/game/onlineProtocol';
 import { getOpponentByIndex, PENS } from '../src/game/content';
+import { getRivalPen } from '../src/game/garage';
 import { getAuraRank } from '../src/game/ranking';
 import { createRankedAuth } from './rankedAuth';
 
@@ -16,6 +18,11 @@ import { LobbyError } from './social';
 import { live, usesLiveContent } from '../src/game/live';
 import { attachLiveOps } from './liveOps';
 import { regions } from '../src/game/social';
+
+import { ChallengeError, reserveSeat, rememberPlayer, event, finishDuel, rivalry } from './challenge';
+import { challengeTransactions } from './challengeStorage';
+import { challengeRoutes } from './challengeRoutes';
+import { challengeCode } from '../src/game/challengeProtocol';
 
 const app = express();
 const gzipReplay = promisify(gzip);
@@ -29,7 +36,14 @@ const allowedOrigins = new Set(
     .split(',').map(origin => origin.trim())
 );
 
+const challengeStore = competition?.store && 'challengeStorage' in competition.store ? competition.store.challengeStorage()
+  : process.env.CHALLENGE_ALLOW_MEMORY === 'true' ? challengeTransactions() : undefined;
+const challengeMatches = new WeakMap<OnlineMatch, { code: string; id: string }>();
+
 interface Session {
+  guestSearch?: { id: string; joined: number; level: unknown; requestId?: string };
+  bot?: NonNullable<Extract<OnlineStatus, { status: 'matched' }>['bot']> & { id: string };
+  challenge?: { code: string; side: OnlineSide };
   token: string;
   seen: number;
   privateCode?: string;
@@ -43,6 +57,48 @@ interface Session {
 const privateGames = new WeakMap<OnlineMatch,(firstWon:boolean)=>void>();
 const sessions = new Map<string, Session>();
 const queue = new Set<Session>();
+const guestRequests = new Map<string, Session>();
+const completedBots = new WeakSet<OnlineMatch>();
+
+function pairGuests(now: number) {
+  const present = [...queue].filter(session => now - session.seen < queuePresenceMs);
+  for (let index = 0; index + 1 < present.length; index += 2) {
+    const first = present[index], second = present[index + 1];
+    queue.delete(first);
+    queue.delete(second);
+    const match = new OnlineMatch(now, undefined, undefined, true);
+    first.match = second.match = match;
+    first.side = 'p1';
+    second.side = 'p2';
+    const matchId = randomUUID();
+    logQueue('online_human_matched', first.guestSearch!, now, { match: matchId });
+    logQueue('online_human_matched', second.guestSearch!, now, { match: matchId });
+  }
+}
+
+function tryBotFallback(session: Session, now: number) {
+  const search = session.guestSearch;
+  if (!botFallbackEnabled || live.maintenance || !search?.requestId || !queue.has(session) || now - search.joined < botWaitMs) return;
+  // Recheck human pairing before allocating a bot. Run only on a fresh player poll.
+  pairGuests(now);
+  if (!queue.delete(session)) return;
+  const rival = selectOnlineRival(search.level);
+  const match = new OnlineMatch(now, rival, ONLINE_PEN, true, true);
+  match.startAfterIntro(now - 1_250);
+  session.side = 'p1';
+  session.match = match;
+  session.bot = { id: randomUUID(), name: rival.name, rivalIndex: rival.index, penId: getRivalPen(rival).id, startsAt: match.startsAt };
+  logQueue('online_bot_fallback_started', search, now, { match: session.bot.id });
+}
+
+function logBotCompletion(session: Session, now: number) {
+  const match = session.match;
+  const winner = match?.state.winner;
+  if (!session.bot || !session.guestSearch || !match || !winner ||
+      match.state.score[winner] !== 2 || completedBots.has(match)) return;
+  completedBots.add(match);
+  logQueue('online_bot_match_completed', session.guestSearch, now, { match: session.bot.id });
+}
 const rankedQueue = new Set<Session>();
 const authenticatedMatches = new WeakMap<OnlineMatch,
   { id: string; p1: string; p2: string; practice: boolean } | { id: string; p1: string; rival: number }>();
@@ -109,6 +165,17 @@ function recordResult(match: OnlineMatch, now: number): Promise<unknown> | undef
   const meta = authenticatedMatches.get(match);
   const winner = match.state.winner;
   if(winner) privateGames.get(match)?.(winner==='p1');
+  const challenge = challengeMatches.get(match);
+  if (challenge && challengeStore && winner && match.state.score[winner] === 2 && match.playedSides.size === 2) {
+    const saved = recordedMatches.get(match);
+    if (saved) return saved;
+    const writing = challengeStore(state => finishDuel(state, challenge.code, challenge.id, winner)).catch(error => {
+      recordedMatches.delete(match);
+      throw error;
+    });
+    recordedMatches.set(match, writing);
+    return writing;
+  }
   if (!competition || !meta || !winner) return;
   if ('practice' in meta && meta.practice) return;
   const recorded = recordedMatches.get(match);
@@ -132,8 +199,11 @@ function reportStoreFailure() { console.error('Ranked storage operation failed.'
 
 function closeSession(session: Session, now: number) {
   session.cancelSeat?.();
-  queue.delete(session);
+  if (queue.delete(session) && session.guestSearch) {
+    logQueue('online_queue_cancelled', session.guestSearch, now, { reason: now - session.seen >= SESSION_IDLE_MS ? 'idle' : 'cancelled' });
+  }
   rankedQueue.delete(session);
+  if (session.guestSearch?.requestId) guestRequests.delete(session.guestSearch.requestId);
   sessions.delete(session.token);
   if (session.side && session.match) {
     session.match.forfeit(session.side, now);
@@ -149,10 +219,15 @@ function collectExpired(now: number) {
       closeSession(session,now);
       continue;
     }
+    if (now - session.seen >= SESSION_IDLE_MS) {
+      closeSession(session, now)?.catch(reportStoreFailure);
+      continue;
+    }
     if (match && (!session.ranked || match.state.turn === session.side)) {
       if (session.ranked) match.allowReconnect(now, session.seen);
       match.expireTurn(now);
-      match.playAi(now);
+      if (!session.bot || now - session.seen < queuePresenceMs) match.playAi(now);
+      logBotCompletion(session, now);
       recordResult(match, now)?.catch(reportStoreFailure);
     }
     if (now - session.seen >= SESSION_IDLE_MS
@@ -229,6 +304,13 @@ app.post(['/api/online/auth/google', '/api/online/auth/google/check'], (_req, re
 app.get(['/api/online/auth/google/start/:launch', '/api/online/auth/google/callback'],
   (_req, res) => { res.sendStatus(503); });
 
+const challengeApi = challengeStore && challengeRoutes(app, challengeStore, async authorization => {
+  const identity = await competition?.verifyIdentity(authorization);
+  if (!identity || !competition) return null;
+  const profile = await competition.store.open(identity);
+  return { id: identity.id, displayName: profile.displayName, rating: profile.rating };
+});
+
 const socialLimits=new Map<string,{until:number;count:number}>();
 app.post('/api/online/social',route(async(req,res)=>{
   const identity=await competition?.verifyIdentity(req.get('Authorization'));
@@ -258,7 +340,55 @@ app.post('/api/online/join', route(async (req, res) => {
     return;
   }
   const mode = req.body?.mode ?? 'guest';
+  const requestId = typeof req.body?.requestId === 'string' && /^[a-f0-9-]{36}$/.test(req.body.requestId)
+    ? req.body.requestId as string : undefined;
+  const previousGuest = requestId && mode === 'guest' ? guestRequests.get(requestId) : undefined;
+  if (previousGuest) { res.status(201).json({ token: previousGuest.token }); return; }
   if (live.maintenance || (!live.ranked && mode === 'ranked')) { res.sendStatus(503); return; }
+  if (mode === 'challenge') {
+    if (!challengeApi || !challengeStore) { res.sendStatus(503); return; }
+    const proof = req.body?.challenge;
+    if (!proof || typeof proof.code !== 'string' || !challengeCode.test(proof.code)) {
+      throw new ChallengeError(400, 'Enter a valid challenge code.');
+    }
+    challengeApi.limit('join-ip:' + req.ip, 150);
+    const candidate = await challengeApi.player(req, { ...proof, pen: req.body.penId });
+    challengeApi.limit('join:' + candidate.device, 20);
+    const side = await challengeStore(state => {
+      const seat = reserveSeat(state, proof.code, candidate);
+      rememberPlayer(state, candidate);
+      return seat;
+    });
+    if (sessions.size >= MAX_SESSIONS) { res.sendStatus(503); return; }
+    for (const existing of sessions.values()) {
+      if (existing.challenge?.code === proof.code && existing.challenge?.side === side && !existing.match?.state.winner) {
+        // Rejoin after a reload or lost HTTP response without duplicating the seat.
+        if (existing.privateCode === candidate.device) { res.status(201).json({ token: existing.token }); return; }
+        throw new ChallengeError(409, 'This seat is active on another device.');
+      }
+    }
+    const token = randomUUID();
+    const player: Session = { token, seen: now, privateCode: candidate.device, side,
+      challenge: { code: proof.code, side },
+      ranked: { rating: 0, displayName: candidate.fighter.name, penId: candidate.fighter.pen, character: candidate.fighter.avatar } };
+    const other = [...sessions.values()].find(session => session.challenge?.code === proof.code &&
+      session.challenge?.side !== side && !session.match);
+    sessions.set(token, player);
+    if (other) {
+      const match = new OnlineMatch(Date.now());
+      match.startAfterIntro(Date.now());
+      player.match = other.match = match;
+      const id = randomUUID();
+      challengeMatches.set(match, { code: proof.code, id });
+      const p1 = side === 'p1' ? player : other;
+      const p2 = side === 'p2' ? player : other;
+      rankedPlayers.set(match, { p1: p1.ranked!, p2: p2.ranked! });
+      void challengeStore(state => {
+        if (!state.invites[proof.code]?.finished) event(state, 'first_match_started', { code: proof.code, match: id });
+      }).catch(reportStoreFailure);
+    }
+    res.status(201).json({ token }); return;
+  }
   if (mode !== 'guest' && mode !== 'ranked' && mode !== 'room' && mode !== 'verified_tournament') {
     res.sendStatus(400);
     return;
@@ -348,16 +478,11 @@ app.post('/api/online/join', route(async (req, res) => {
     res.status(201).json({ token });
     return;
   }
-  const waiting = queue.values().next().value;
-  if (waiting) {
-    queue.delete(waiting);
-    const match = new OnlineMatch(now, undefined, undefined, true);
-    waiting.match = player.match = match;
-    waiting.side = 'p1';
-    player.side = otherSide(waiting.side);
-  } else {
-    queue.add(player);
-  }
+  player.guestSearch = { id: randomUUID(), requestId, joined: now, level: req.body?.level };
+  if (requestId) guestRequests.set(requestId, player);
+  queue.add(player);
+  logQueue('online_queue_entered', player.guestSearch, now);
+  pairGuests(now);
   res.status(201).json({ token });
 }));
 
@@ -388,8 +513,17 @@ async function sendMatchState(session: Session, match: OnlineMatch, side: Online
     },
     result: resultReady ? await competition?.store.rankedResult(meta.id, session.accountId) : undefined,
   } : undefined;
+  const challenge = challengeMatches.get(match);
+  const challengeResult = challenge && state.winner && !includeReplay && challengeStore
+    ? await Promise.resolve(recordResult(match, now)).then(() =>
+      challengeStore(db => rivalry(db, challenge.code, side))).catch(() => undefined) : undefined;
+  const challengePair = challenge && players ? {
+    id: challenge.id, startsAt: match.startsAt, privateGame: true, practice: true, players,
+  } : undefined;
+  const bot = session.bot;
   const packet = {
-    status: 'matched', side, now, state, ranked, replay: includeReplay ? replay : undefined,
+    bot: bot ? { name: bot.name, rivalIndex: bot.rivalIndex, penId: bot.penId, startsAt: bot.startsAt } : undefined,
+    status: 'matched', side, now, state, ranked: challengePair ?? ranked, challengeResult, replay: includeReplay ? replay : undefined,
   } satisfies OnlineStatus;
   if (includeReplay) {
     res.vary('Accept-Encoding');
@@ -411,6 +545,8 @@ app.get('/api/online/state', route(async (req, res) => {
     return;
   }
   session.seen = now;
+  if (queue.has(session)) pairGuests(now);
+  tryBotFallback(session, now);
   if (!session.match || !session.side) {
     res.json({ status: 'waiting' } satisfies OnlineStatus);
     return;
@@ -434,7 +570,10 @@ app.post('/api/online/flick', route(async (req, res) => {
     return;
   }
   const accepted = session.match.play(session.side, revision, flick, now);
-  if (accepted) recordResult(session.match, Date.now())?.catch(reportStoreFailure);
+  if (accepted) {
+    logBotCompletion(session, Date.now());
+    recordResult(session.match, Date.now())?.catch(reportStoreFailure);
+  }
   if (accepted && req.query.presentation === '1') {
     await sendMatchState(session, session.match, session.side, req, res);
     return;
@@ -476,6 +615,7 @@ app.post('/api/online/competition/pens/:id', route(async (req, res) => {
 }));
 
 const onlineError: ErrorRequestHandler = (error, _req, res, next) => {
+  if (error instanceof ChallengeError) { res.status(error.status).json({ error: error.message }); return; }
   if (error instanceof LobbyError) {res.status(409).json({error:error.message});return;}
   if (res.headersSent) { next(error); return; }
   if (error?.status === 400 || error?.status === 413) { res.sendStatus(error.status); return; }
@@ -491,4 +631,9 @@ const host = process.env.HOST ?? '127.0.0.1';
 const server = app.listen(port, host, () => {
   const address = server.address();
   console.log(`Pen Fight Aura Wars online server listening on ${host}:${typeof address === 'object' && address ? address.port : port}`);
+  if (challengeStore) {
+    void challengeStore(() => undefined)
+      .then(() => console.info('Challenge storage ready:', competition?.store && 'challengeStorage' in competition.store ? 'Postgres' : 'memory'))
+      .catch(() => console.error('Challenge storage unavailable. Check migration and service-role grants.'));
+  }
 });

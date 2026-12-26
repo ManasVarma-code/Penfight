@@ -1,8 +1,9 @@
+import type { ChallengeResult } from './challengeProtocol';
 import type { FlickCommand, PhysicsEvent, PhysicsSnapshot } from './types';
 import type { RankedHistoryEntry } from './ranking';
 
 export type OnlineSide = 'p1' | 'p2';
-export type DuelMode = 'guest' | 'ranked' | 'room';
+export type DuelMode = 'guest' | 'ranked' | 'room' | 'challenge';
 export type OnlineFlick = Pick<FlickCommand, 'aimRadians' | 'gripOffset01' | 'normalizedPower'>;
 
 export const ONLINE_DESK = 'school_oak';
@@ -39,6 +40,8 @@ export type OnlineStatus =
       now: number;
       state: OnlineMatchState;
       replay?: OnlineReplay;
+      bot?: { name: string; rivalIndex: number; penId: string; startsAt: number };
+      challengeResult?: ChallengeResult;
       ranked?: {
         id: string;
         startsAt: number;

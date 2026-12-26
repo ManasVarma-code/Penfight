@@ -57,13 +57,13 @@ export class OnlineMatch {
   finishedAt?: number;
 
   constructor(now: number, private readonly rival?: OpponentSpec, equippedPen: string = ONLINE_PEN,
-    preserveHostedGuestPhysics = false) {
+    preserveHostedGuestPhysics = false, readonly onlineBot = false) {
     this.physics = new MatterPhysicsAdapter(preserveHostedGuestPhysics);
     this.startsAt = now;
-    this.desk = getDeskById(rival?.deskId ?? ONLINE_DESK);
+    this.desk = getDeskById(onlineBot ? ONLINE_DESK : rival?.deskId ?? ONLINE_DESK);
     this.playerPen = getPenById(rival ? equippedPen : ONLINE_PEN);
     this.rivalPen = rival ? getRivalPen(rival) : getPenById(ONLINE_PEN);
-    this.physics.initializeRound(this.seed, this.playerPen, this.rivalPen, 'p2', this.desk, !!rival);
+    this.physics.initializeRound(this.seed, this.playerPen, this.rivalPen, 'p2', this.desk, !!rival && !onlineBot);
     this.state = {
       revision: 0, snapshot: this.physics.snapshot(), score: { p1: 0, p2: 0 },
       surge: { p1: 0, p2: 0 }, turn: 'p1', round: 1, shots: 0, winner: null,
@@ -72,11 +72,11 @@ export class OnlineMatch {
   }
 
   private resetRound() {
-    this.starter = otherSide(this.starter);
+    this.starter = otherSide(this.onlineBot ? this.state.turn : this.starter);
     this.state.turn = this.starter;
     this.state.shots = 0;
     this.physics.initializeRound(this.seed + ++this.roundSeedOffset, this.playerPen, this.rivalPen,
-      'p2', this.desk, !!this.rival);
+      'p2', this.desk, !!this.rival && !this.onlineBot);
   }
 
   forfeit(side: OnlineSide, now: number) {
@@ -108,7 +108,9 @@ export class OnlineMatch {
     if (!this.rival || state.winner || state.turn !== 'p2' || now >= state.deadline) return;
     const rivalIndex = this.rival.index;
     const shotId = `${this.seed}_${state.revision + 1}`;
-    const readyAt = (this.replay?.endAt ?? this.startsAt) + getTournamentReactionSeconds(rivalIndex, shotId) * 1000;
+    const pause = this.onlineBot ? 1.05 + ((this.seed + state.revision * 113) % 850) / 1_000
+      : getTournamentReactionSeconds(rivalIndex, shotId);
+    const readyAt = (this.replay?.endAt ?? this.startsAt) + pause * 1000;
     if (now < readyAt) return;
     const suddenDeath = 1 + Math.max(0, Math.min(5, state.shots + 1 - SUDDEN_DEATH_START_SHOT + 1)) * 0.03;
     const plan = planTournamentFlick(
@@ -117,7 +119,18 @@ export class OnlineMatch {
     );
     let next = plan.next();
     while (!next.done) next = plan.next();
-    this.play('p2', state.revision, next.value.shot, now);
+    const shot = next.value.shot;
+    if (this.onlineBot) {
+      const variation = (this.seed + Math.imul(state.revision + 1, 193)) % 100;
+      const errorChance = 22 - Math.floor(rivalIndex / 3);
+      if (variation < errorChance) {
+        const direction = variation % 2 ? 1 : -1;
+        shot.aimRadians += direction * (0.10 + variation * 0.013);
+        shot.gripOffset01 = Math.max(-1, Math.min(1, shot.gripOffset01 + direction * 0.14));
+        shot.normalizedPower = Math.max(0.05, Math.min(1, shot.normalizedPower * (variation < 5 ? 1.14 : 0.65)));
+      }
+    }
+    this.play('p2', state.revision, shot, now);
   }
 
   play(side: OnlineSide, revision: number, flick: OnlineFlick, now: number): boolean {
@@ -131,7 +144,7 @@ export class OnlineMatch {
     if (turbo) state.surge[side] = 0;
     state.shots++;
     const suddenDeath = 1 + Math.max(0, Math.min(5, state.shots - SUDDEN_DEATH_START_SHOT + 1)) * 0.03;
-    const openingPower = !this.rival && state.shots === 1 ? OPENING_FLICK_MULT : 1;
+    const openingPower = (!this.rival || this.onlineBot) && state.shots === 1 ? OPENING_FLICK_MULT : 1;
     this.physics.submitFlick(
       { ...flick, playerId: side, shotId: String(state.revision + 1) },
       turbo ? TURBO_IMPULSE_MULT : 1,
@@ -171,7 +184,7 @@ export class OnlineMatch {
       const stop = firstOut
         ? step - firstOutStep >= koWindowSteps + fallSteps
         : step >= turnSteps || this.physics.getRestDuration() >=
-          (this.rival ? REST_HOLD_SECONDS : ONLINE_REST_HOLD_SECONDS);
+          (this.rival && !this.onlineBot ? REST_HOLD_SECONDS : ONLINE_REST_HOLD_SECONDS);
       if (step % 4 === 0 || stop) {
         const frame = recordFrame(this.physics, events);
         frames.push(frame);
