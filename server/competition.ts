@@ -1,9 +1,9 @@
 import { contacts, updateSocial, type Social } from "./social";
 import { createHash, randomBytes, verify, type KeyObject } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import { PENS, TOURNAMENT_LADDER } from './rankedGame/content';
-import { calculateTournamentReward, getTournamentAchievements } from './rankedGame/progression';
-import { getAuraRank, STARTING_RATING, type RankedHistoryEntry } from './rankedGame/ranking';
+import { PENS, TOURNAMENT_LADDER } from '../src/game/content';
+import { calculateTournamentReward, getTournamentAchievements } from '../src/game/progression';
+import { getAuraRank, STARTING_RATING, type RankedHistoryEntry } from '../src/game/ranking';
 
 export type Leaderboard = 'ranked' | 'tournament' | 'wealth';
 export interface OfflineBackup { version: number; progress: Record<string, unknown> }
@@ -168,6 +168,10 @@ export class CompetitionStore {
   }
 
   close() { this.db.close(); }
+
+  liveDistribution() {
+    return this.db.prepare("SELECT json_array_length(progress, '$.defeatedRivals') AS clears, count(*) AS players FROM offline_backups GROUP BY 1 ORDER BY 1").all();
+  }
 
   getOfflineBackup(accountId: string): OfflineBackup | null {
     const row = this.db.prepare('SELECT version, progress FROM offline_backups WHERE account_id = ?').get(accountId);

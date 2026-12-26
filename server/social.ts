@@ -1,6 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import type { CompetitiveProfile } from './competition';
-import { regions, type SocialView } from './rankedGame/social';
+import { regions, type SocialView } from '../src/game/social';
 
 export type Social = {code:string; links:string[]; region:string};
 export function code(bytes=6) { return randomBytes(bytes).toString('hex').toUpperCase(); }

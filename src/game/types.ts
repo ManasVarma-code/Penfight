@@ -20,11 +20,18 @@ export type PenStyleKind =
   | 'spinner'
   | 'fountain';
 
+export type PenUpgradePart = 'grip' | 'nib';
+
 export interface PenSpec {
+  /** Additional surface drag when another pen knocks this one along the desk. */
+  impactGrip?: number;
+  /** Mid-power response of the flick input. */
+  powerCurve?: number;
   id: string;
   name: string;
   tagline: string;
   unlockCoins: number;
+  requiredTournamentWins: number;
   style: PenStyleKind;
   // Relative physics multipliers (Blueprint §5)
   mass: number;
@@ -56,17 +63,13 @@ export interface DeskSpec {
 
 export interface OpponentSpec {
   index: number;
-  rankIndex: number; // 0..3
+  rankIndex: number; // Zero-based tournament league
   rankName: string;
   name: string;
   title: string;
   isBoss: boolean;
   penId: string;
   deskId: string;
-  candidates: number;
-  angleSpreadDeg: number;
-  powerSpread: number;
-  edgeBias: number;
 }
 
 export interface FlickCommand {
@@ -108,6 +111,7 @@ export interface PhysicsEvent {
 }
 
 export interface PhysicsSnapshot {
+  tournament?: true;
   p1: PenBodyState;
   p2: PenBodyState;
   isAtRest: boolean;
@@ -132,12 +136,17 @@ export interface MatchLedger {
   baseCoins: number;
   oneShotKoBonus: number;
   firstCritBonus: number;
+  firstClearBonus?: number;
+  achievementBonus?: number;
+  newAchievements?: string[];
+  doubleCoinsBonus?: number;
   totalCoins: number;
   doubled: boolean;
   opponentName: string;
   opponentRank: string;
   wasBoss: boolean;
   unlockedNewDesk?: string;
+  weekly?: { complete: boolean; expired: boolean; cleanSweepBonus?: number };
 }
 
 export type RewardPlacement =
@@ -181,32 +190,43 @@ export interface AdMetrics {
 
 export interface ProfileV1 {
   schemaVersion: 1;
+  cosmetics: import('./cosmetics').Cosmetics;
   revision: number;
   coins: number;
   unlockedPens: string[];
   equippedPenId: string;
-  penMastery: Record<string, number>; // 0..5 levels (+1% each, max +5% Tournament only)
+  penMastery: Record<string, number>; // Saved nib levels, including legacy mastery purchases
+  penGripLevels: Record<string, number>;
   unlockedDeskIds: string[];
   equippedDeskId: string;
-  highestTournamentOpponent: number; // 0..15 unlocked index
+  highestTournamentOpponent: number; // Zero-based index of the furthest unlocked rival
   selectedOpponentIndex: number;
   tournamentWins: number;
+  defeatedRivals: number[];
+  weeklyTournament?: import('./weeklyTournament').WeeklyProgress;
+  lifetimeAuraEarned: number;
   totalKOs: number;
   currentWinStreak: number;
   bestWinStreak: number;
   claimedRewardIds: string[];
+  lastGiftStart?: number;
   pendingReward?: PendingRewardRecord;
   matchesSinceInterstitial: number;
   lastInterstitialAt: number;
   muted: boolean;
+  hapticsEnabled: boolean;
   reducedMotion: boolean;
   localChestDay: string;
   localChestCount: number;
+  dailyDoubleDay: string;
+  dailyDoubleCount: number;
+  pendingDoubleOffer?: { matchId: string; points: number };
   adMetrics: AdMetrics;
 }
 
 export interface HudSnapshot {
   shellState: GameShellState;
+  offlineMatch?: { id: string; weeklyStage?: number };
   mode: MatchMode;
   turn: 'p1' | 'p2';
   turnPhase: TurnPhase;

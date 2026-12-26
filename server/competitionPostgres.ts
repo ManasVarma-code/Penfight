@@ -1,7 +1,7 @@
 import { contacts, updateSocial } from "./social";
 import { createHash, randomBytes } from 'node:crypto';
 import { Pool, type PoolClient } from 'pg';
-import type { RankedHistoryEntry } from './rankedGame/ranking';
+import type { RankedHistoryEntry } from '../src/game/ranking';
 import {
   applyPurchase, applyRankedResult, applyTournamentResult, newCompetitor, publicRank, rivalAvailable,
   type CompetitiveProfile, type Identity, type Leaderboard, type OfflineBackup,
@@ -31,6 +31,12 @@ export class PostgresCompetitionStore {
   }
 
   async close() { await this.pool.end(); }
+
+  async liveDistribution() {
+    return (await this.pool.query(`SELECT CASE WHEN jsonb_typeof(progress->'defeatedRivals')='array'
+      THEN jsonb_array_length(progress->'defeatedRivals') ELSE 0 END AS clears, count(*)::int AS players
+      FROM ${schema}.offline_backups GROUP BY 1 ORDER BY 1`)).rows;
+  }
 
   async getOfflineBackup(accountId: string): Promise<OfflineBackup | null> {
     const { rows } = await this.pool.query<OfflineBackup>(

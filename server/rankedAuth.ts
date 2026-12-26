@@ -1,3 +1,4 @@
+import { signInReturn } from './signInReturn';
 import { createHash, randomBytes } from 'node:crypto';
 import { Router, type Response } from 'express';
 import type { Identity } from './competition';
@@ -14,6 +15,8 @@ interface Challenge {
   started: boolean;
   consumed: boolean;
   failed?: boolean;
+  inlineSignup?: boolean;
+  verifiedNewId?: string;
   accountMissing?: boolean;
   redeeming?: boolean;
   identity?: Identity;
@@ -29,29 +32,12 @@ export type RankedAuthConfig = { redirectUri: string } & (
 );
 const supabaseCookie = 'pf_supabase_state';
 
-function signInPage(res: Response, status: number, returnToApp = false) {
-  const title = status === 200 ? 'You’re signed in' : 'Sign-in didn’t finish';
-  const message = status === 200 ? 'Return to Pen Fight Aura Wars to load your progress.'
-    : status === 404 ? 'There’s no fighter profile for this Google account. Return to the game and choose Sign up.'
-      : 'Return to Pen Fight Aura Wars and try signing in again.';
-  const button = returnToApp
-    ? '<a href="intent://ranked-auth/complete#Intent;scheme=penfightaurawars;package=com.penfightroyale.game;end">Return to game</a>'
-    : '<p class="hint">You can close this tab.</p>';
+function signInPage(res: Response, status: number, returnToApp = false, needsName = false) {
   res.status(status).set({
     'Cache-Control': 'no-store',
     'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
     'Referrer-Policy': 'no-referrer',
-  }).type('html').send(`<!doctype html>
-<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>${title} · Pen Fight Aura Wars</title><style>
-:root { color-scheme: dark; font: 16px system-ui, sans-serif; background: #0a1220; color: #e7f3ff; }
-body { margin: 0; min-height: 100dvh; display: grid; place-items: center; padding: 24px; box-sizing: border-box; }
-main { max-width: 400px; text-align: center; padding: 32px 24px; background: #111f32; border: 1px solid #27516a; border-radius: 24px; }
-.brand { color: #9fe7f7; font-weight: 700; }
-h1 { margin: 12px 0; font-size: 1.75rem; } p { line-height: 1.5; }
-a { display: block; padding: 14px; margin-top: 24px; border-radius: 12px; background: #79e4f5; color: #101c2d; font-weight: 750; }
-.hint { color: #bdcddd; }
-</style></head><body><main><div class="brand">Pen Fight Aura Wars</div><h1>${title}</h1><p>${message}</p>${button}</main></body></html>`);
+  }).type('html').send(signInReturn(status, returnToApp, needsName));
 }
 
 interface RankedAccountStore {
@@ -85,7 +71,7 @@ export function createRankedAuth(store: RankedAccountStore, config: RankedAuthCo
     const key = secret();
     const launch = secret();
     challenges.set(key, {
-      launch, deadline: Date.now() + lifetime, name, mode, fullName, state: secret(), verifier: secret(),
+      inlineSignup: req.body?.inlineSignup === true, launch, deadline: Date.now() + lifetime, name, mode, fullName, state: secret(), verifier: secret(),
       started: false, consumed: false, returnToApp: req.body?.returnToApp === true,
     });
     res.status(201).json({ check: key, url: new URL(`/api/online/auth/google/start/${launch}`, redirect).href });
@@ -158,6 +144,11 @@ export function createRankedAuth(store: RankedAccountStore, config: RankedAuthCo
       const id = `google:${sub}`;
       const existing = await store.get(id);
       if (!existing && attempt.mode === 'signin') {
+        if (attempt.inlineSignup) {
+          attempt.verifiedNewId = id;
+          signInPage(res, 200, attempt.returnToApp, true);
+          return;
+        }
         attempt.accountMissing = true;
         signInPage(res, 404, attempt.returnToApp);
         return;
@@ -175,6 +166,16 @@ export function createRankedAuth(store: RankedAccountStore, config: RankedAuthCo
   router.post('/auth/google/check', async (req, res, next) => {
     const attempt = typeof req.body?.check === 'string' ? active(challenges.get(req.body.check)) : undefined;
     if (!attempt || attempt.failed) { res.sendStatus(410); return; }
+    if (attempt.verifiedNewId) {
+      const details = req.body.profile;
+      if (!details) { res.json({ needsProfile: true }); return; }
+      const username = typeof details.displayName === 'string' ? details.displayName.trim() : '';
+      const fullName = typeof details.fullName === 'string' ? details.fullName.trim() : '';
+      if (!/^[\p{L}\p{N}][\p{L}\p{N} _'-]{1,23}$/u.test(username) ||
+          !/^[\p{L}\p{M}][\p{L}\p{M} .'-]{1,49}$/u.test(fullName)) { res.sendStatus(400); return; }
+      attempt.identity = { id: attempt.verifiedNewId, displayName: username, username, fullName };
+      delete attempt.verifiedNewId;
+    }
     if (attempt.accountMissing) { res.sendStatus(404); return; }
     if (attempt.token) { res.json({ token: attempt.token }); return; }
     if (!attempt.identity || attempt.redeeming) { res.sendStatus(202); return; }

@@ -6,3 +6,9 @@
 !server/
 !server/**/
 !server/**/*.ts
+!server/dashboard/**
+!server/liveops.sql
+!src/
+!src/game/
+!src/game/**/
+!src/game/**/*.ts

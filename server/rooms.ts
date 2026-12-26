@@ -1,5 +1,5 @@
 import {code,LobbyError} from './social';
-import type {SocialView,RoomView} from './rankedGame/social';
+import type {SocialView,RoomView} from '../src/game/social';
 
 interface Member {id:string; name:string}
 interface Tie {

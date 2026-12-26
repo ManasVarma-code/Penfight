@@ -6,14 +6,16 @@ import type { ErrorRequestHandler, Request, RequestHandler, Response } from 'exp
 import { OnlineMatch, otherSide, parseFlick } from './onlineMatch';
 import { getRank } from './competition';
 import { loadCompetition } from './competitionConfig';
-import { ONLINE_PEN, type OnlineSide, type OnlineStatus } from './rankedGame/onlineProtocol';
-import { getOpponentByIndex, PENS } from './rankedGame/content';
-import { getAuraRank } from './rankedGame/ranking';
+import { ONLINE_PEN, type OnlineSide, type OnlineStatus } from '../src/game/onlineProtocol';
+import { getOpponentByIndex, PENS } from '../src/game/content';
+import { getAuraRank } from '../src/game/ranking';
 import { createRankedAuth } from './rankedAuth';
 
 import { roomAction, seat, cleanupRooms } from './rooms';
 import { LobbyError } from './social';
-import { regions } from './rankedGame/social';
+import { live, usesLiveContent } from '../src/game/live';
+import { attachLiveOps } from './liveOps';
+import { regions } from '../src/game/social';
 
 const app = express();
 const gzipReplay = promisify(gzip);
@@ -63,7 +65,8 @@ async function pairRanked(now: number) {
     for (const second of rankedQueue) {
       if (first === second) continue;
       const candidate = second.ranked!;
-      const gap = Math.abs(search.rating - candidate.rating);
+      // Prefer the first available rival inside the band. Never delay a match outside it.
+      const gap = Math.max(0, Math.abs(search.rating - candidate.rating) - live.rankBand);
       if (gap >= bestGap || !await competition.store.rankPairEligible(first.accountId!, second.accountId!, now)) continue;
       best = second;
       bestGap = gap;
@@ -182,6 +185,12 @@ app.use('/api/online', (req, res, next) => {
   parser(req, res, next);
 });
 
+attachLiveOps(app, async () => ({
+  sessions: [...sessions.values()].filter(s => Date.now()-s.seen <= SESSION_IDLE_MS).length,
+  queue: queue.size + rankedQueue.size,
+  distribution: competition ? await competition.store.liveDistribution() : null,
+}));
+
 const route = (handler: (req: Request, res: Response) => Promise<void>): RequestHandler =>
   (req, res, next) => { void handler(req, res).catch(next); };
 
@@ -200,6 +209,10 @@ app.put('/api/online/competition/offline-backup', route(async (req, res) => {
       !progress || progress.schemaVersion !== 1 || !Number.isSafeInteger(progress.coins) || progress.coins < 0) {
     res.sendStatus(400);
     return;
+  }
+  if (version > 0 && req.body.liveSchema !== 1 && (process.env.LIVEOPS_DATABASE_URL || process.env.LIVEOPS_USE_COMPETITION_DB === 'true' || process.env.LIVEOPS_DB_PATH)) {
+    const previous = await competition.store.getOfflineBackup(identity.id);
+    if (previous && usesLiveContent(previous.progress)) { res.sendStatus(426); return; }
   }
   if (!await competition.store.putOfflineBackup(identity.id, version, progress)) { res.sendStatus(409); return; }
   res.json({ version: version + 1 });
@@ -245,6 +258,7 @@ app.post('/api/online/join', route(async (req, res) => {
     return;
   }
   const mode = req.body?.mode ?? 'guest';
+  if (live.maintenance || (!live.ranked && mode === 'ranked')) { res.sendStatus(503); return; }
   if (mode !== 'guest' && mode !== 'ranked' && mode !== 'room' && mode !== 'verified_tournament') {
     res.sendStatus(400);
     return;

@@ -1,19 +1,19 @@
+import { live } from '../src/game/live';
+import { getRivalPen } from '../src/game/garage';
 import { randomInt } from 'node:crypto';
 import {
   DOUBLE_KO_WINDOW_MS, DRAW_SHOT_LIMIT, FIXED_DT, HARD_TURN_TIMEOUT_SECONDS,
   REST_HOLD_SECONDS, SUDDEN_DEATH_START_SHOT, TURBO_IMPULSE_MULT, getDeskById, getPenById,
-} from './rankedGame/content';
+} from '../src/game/content';
 import {
-  ONLINE_DESK, ONLINE_FRAME_MS, ONLINE_PEN,
+  ONLINE_DESK, ONLINE_FRAME_MS, ONLINE_PEN, OPENING_FLICK_MULT,
   type OnlineFlick, type OnlineMatchState, type OnlineReplay, type OnlineSide,
-} from './rankedGame/onlineProtocol';
-import { MatterPhysicsAdapter } from './rankedGame/physics/matterAdapter';
-import { getTournamentReactionSeconds, planTournamentFlick } from './rankedGame/ai/aiController';
-import type { OpponentSpec, PhysicsEvent } from './rankedGame/types';
+} from '../src/game/onlineProtocol';
+import { MatterPhysicsAdapter } from '../src/game/physics/matterAdapter';
+import { getTournamentReactionSeconds, planTournamentFlick } from '../src/game/ai/aiController';
+import type { OpponentSpec, PhysicsEvent } from '../src/game/types';
 
 const TURN_MS = 30_000;
-// Balance the opening exchange without weakening later edge attacks.
-const OPENING_FLICK_MULT = 0.52;
 const ONLINE_REST_HOLD_SECONDS = 0.22;
 const KO_PRESENTATION_MS = 650;
 export const otherSide = (side: OnlineSide): OnlineSide => side === 'p1' ? 'p2' : 'p1';
@@ -49,6 +49,7 @@ export class OnlineMatch {
   private readonly desk;
   private readonly playerPen;
   private readonly rivalPen;
+  private readonly accuracy = live.aiPercent;
   readonly state: OnlineMatchState;
   readonly playedSides = new Set<OnlineSide>();
   startsAt: number;
@@ -61,7 +62,7 @@ export class OnlineMatch {
     this.startsAt = now;
     this.desk = getDeskById(rival?.deskId ?? ONLINE_DESK);
     this.playerPen = getPenById(rival ? equippedPen : ONLINE_PEN);
-    this.rivalPen = getPenById(rival?.penId ?? ONLINE_PEN);
+    this.rivalPen = rival ? getRivalPen(rival) : getPenById(ONLINE_PEN);
     this.physics.initializeRound(this.seed, this.playerPen, this.rivalPen, 'p2', this.desk, !!rival);
     this.state = {
       revision: 0, snapshot: this.physics.snapshot(), score: { p1: 0, p2: 0 },
@@ -112,7 +113,7 @@ export class OnlineMatch {
     const suddenDeath = 1 + Math.max(0, Math.min(5, state.shots + 1 - SUDDEN_DEATH_START_SHOT + 1)) * 0.03;
     const plan = planTournamentFlick(
       { ...state.snapshot, p2: { ...state.snapshot.p2, owner: 'ai' } },
-      this.desk, rivalIndex, shotId, state.surge.p2 >= 100 ? TURBO_IMPULSE_MULT : 1, suddenDeath
+      this.desk, rivalIndex, shotId, state.surge.p2 >= 100 ? TURBO_IMPULSE_MULT : 1, suddenDeath, undefined, this.accuracy
     );
     let next = plan.next();
     while (!next.done) next = plan.next();

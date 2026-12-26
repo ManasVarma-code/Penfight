@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex,nofollow">
+<title>Pen Fight • Game control</title>
+<link rel="stylesheet" href="/liveops/control.css">
+<script defer src="/liveops/control.js"></script>
+</head>
+<body>
+<header><div><b>PEN FIGHT</b> <em>AURA WARS</em></div><span id="revision">Game control</span>
+<button id="leave" hidden>Sign out</button></header>
+<p id="status" role="status"></p>
+<form id="access"><h1>Game control</h1>
+<label>Private admin key<input type="password" id="key" autocomplete="off" required></label>
+<button class="primary">Open dashboard</button></form>
+<main hidden>
+<nav aria-label="Sections"></nav>
+<section><div id="page"></div>
+<footer><button id="discard">Discard changes</button><button id="review" class="primary">Review changes →</button></footer></section>
+</main>
+<dialog><h2 id="title"></h2><div id="preview"></div>
+<p id="error" role="alert"></p>
+<footer><button id="back">Cancel</button><button id="publish" class="primary">Publish</button></footer></dialog>
+</body></html>
