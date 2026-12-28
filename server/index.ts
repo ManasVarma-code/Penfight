@@ -3,7 +3,7 @@ import { promisify } from 'node:util';
 import { gzip } from 'node:zlib';
 import express from 'express';
 import type { ErrorRequestHandler, Request, RequestHandler, Response } from 'express';
-import { botFallbackEnabled, botWaitMs, logQueue, queuePresenceMs, selectOnlineRival } from './onlineFallback';
+import { botFallbackEnabled, botWaitMs, logQueue, queuePresenceMs, nextPracticeFighter, rankedPracticeLevel, selectOnlineRival } from './onlineFallback';
 import { OnlineMatch, otherSide, parseFlick } from './onlineMatch';
 import { getRank } from './competition';
 import { loadCompetition } from './competitionConfig';
@@ -41,7 +41,7 @@ const challengeStore = competition?.store && 'challengeStorage' in competition.s
 const challengeMatches = new WeakMap<OnlineMatch, { code: string; id: string }>();
 
 interface Session {
-  guestSearch?: { id: string; joined: number; level: unknown; requestId?: string };
+  publicSearch?: { id: string; joined: number; level: unknown; requestId?: string };
   bot?: NonNullable<Extract<OnlineStatus, { status: 'matched' }>['bot']> & { id: string };
   challenge?: { code: string; side: OnlineSide };
   token: string;
@@ -71,37 +71,50 @@ function pairGuests(now: number) {
     first.side = 'p1';
     second.side = 'p2';
     const matchId = randomUUID();
-    logQueue('online_human_matched', first.guestSearch!, now, { match: matchId });
-    logQueue('online_human_matched', second.guestSearch!, now, { match: matchId });
+    logQueue('online_human_matched', first.publicSearch!, now, { match: matchId });
+    logQueue('online_human_matched', second.publicSearch!, now, { match: matchId });
   }
 }
 
 function tryBotFallback(session: Session, now: number) {
-  const search = session.guestSearch;
-  if (!botFallbackEnabled || live.maintenance || !search?.requestId || !queue.has(session) || now - search.joined < botWaitMs) return;
+  const search = session.publicSearch;
+  if (!botFallbackEnabled || live.maintenance || !search || session.match || (!session.ranked && !search.requestId) || now - search.joined < botWaitMs) return;
   // Recheck human pairing before allocating a bot. Run only on a fresh player poll.
-  pairGuests(now);
-  if (!queue.delete(session)) return;
+  if (session.ranked) {
+    // Never take a human out of an in-flight ranked pairing.
+    if (rankedQueue.size !== 1 || !rankedQueue.delete(session)) return;
+  } else {
+    pairGuests(now);
+    if (!queue.delete(session)) return;
+  }
   const rival = selectOnlineRival(search.level);
-  const match = new OnlineMatch(now, rival, ONLINE_PEN, true, true);
+  const match = new OnlineMatch(now, rival, session.ranked?.penId ?? ONLINE_PEN, !session.ranked, true);
   match.startAfterIntro(now - 1_250);
   session.side = 'p1';
   session.match = match;
-  session.bot = { id: randomUUID(), name: rival.name, rivalIndex: rival.index, penId: getRivalPen(rival).id, startsAt: match.startsAt };
+  session.bot = { id: randomUUID(), ...nextPracticeFighter(), penId: getRivalPen(rival).id, startsAt: match.startsAt };
+  if (session.ranked && session.accountId) {
+    fallbackMatches.set(match, { id: session.bot.id, accountId: session.accountId, opponent: session.bot.name, rating: session.ranked.rating });
+    rankedPlayers.set(match, {
+      p1: session.ranked,
+      p2: { displayName: session.bot.name, rating: session.ranked.rating, penId: session.bot.penId },
+    });
+  }
   logQueue('online_bot_fallback_started', search, now, { match: session.bot.id });
 }
 
 function logBotCompletion(session: Session, now: number) {
   const match = session.match;
   const winner = match?.state.winner;
-  if (!session.bot || !session.guestSearch || !match || !winner ||
+  if (!session.bot || !session.publicSearch || !match || !winner ||
       match.state.score[winner] !== 2 || completedBots.has(match)) return;
   completedBots.add(match);
-  logQueue('online_bot_match_completed', session.guestSearch, now, { match: session.bot.id });
+  logQueue('online_bot_match_completed', session.publicSearch, now, { match: session.bot.id });
 }
 const rankedQueue = new Set<Session>();
 const authenticatedMatches = new WeakMap<OnlineMatch,
   { id: string; p1: string; p2: string; practice: boolean } | { id: string; p1: string; rival: number }>();
+const fallbackMatches = new WeakMap<OnlineMatch, { id: string; accountId: string; opponent: string; rating: number }>();
 const recordedMatches = new WeakMap<OnlineMatch, Promise<unknown>>();
 const rankedPlayers = new WeakMap<OnlineMatch, Record<OnlineSide, NonNullable<Session['ranked']>>>();
 
@@ -151,6 +164,9 @@ function pairRankedSessions(first: Session, second: Session, practice: boolean) 
   if (!rankedQueue.has(first) || !rankedQueue.has(second)) return;
   rankedQueue.delete(first);
   rankedQueue.delete(second);
+  for (const player of [first, second]) {
+    if (player.publicSearch) logQueue('online_human_matched', player.publicSearch, Date.now());
+  }
   const now = Date.now();
   const match = new OnlineMatch(now);
   match.startAfterIntro(now);
@@ -176,7 +192,22 @@ function recordResult(match: OnlineMatch, now: number): Promise<unknown> | undef
     recordedMatches.set(match, writing);
     return writing;
   }
-  if (!competition || !meta || !winner) return;
+  if (!competition || !winner) return;
+  const fallback = fallbackMatches.get(match);
+  if (fallback && match.state.score[winner] === 2 && match.playedSides.has('p1')) {
+    let pending = recordedMatches.get(match);
+    if (!pending) {
+      pending = Promise.resolve().then(() => competition.store.settleFallback(
+        fallback.id, fallback.accountId, fallback.opponent, fallback.rating, winner === 'p1', now
+      )).catch(error => {
+        recordedMatches.delete(match);
+        throw error;
+      });
+      recordedMatches.set(match, pending);
+    }
+    return pending;
+  }
+  if (!meta) return;
   if ('practice' in meta && meta.practice) return;
   const recorded = recordedMatches.get(match);
   if (recorded) return recorded;
@@ -199,11 +230,11 @@ function reportStoreFailure() { console.error('Ranked storage operation failed.'
 
 function closeSession(session: Session, now: number) {
   session.cancelSeat?.();
-  if (queue.delete(session) && session.guestSearch) {
-    logQueue('online_queue_cancelled', session.guestSearch, now, { reason: now - session.seen >= SESSION_IDLE_MS ? 'idle' : 'cancelled' });
+  if ((queue.delete(session) || rankedQueue.delete(session)) && session.publicSearch) {
+    logQueue('online_queue_cancelled', session.publicSearch, now, { reason: now - session.seen >= SESSION_IDLE_MS ? 'idle' : 'cancelled' });
   }
-  rankedQueue.delete(session);
-  if (session.guestSearch?.requestId) guestRequests.delete(session.guestSearch.requestId);
+
+  if (session.publicSearch?.requestId) guestRequests.delete(session.publicSearch.requestId);
   sessions.delete(session.token);
   if (session.side && session.match) {
     session.match.forfeit(session.side, now);
@@ -215,6 +246,10 @@ function collectExpired(now: number) {
   cleanupRooms(now);
   for (const session of sessions.values()) {
     const match = session.match;
+    if (!match && rankedQueue.has(session) && now - session.seen >= queuePresenceMs) {
+      closeSession(session, now);
+      continue;
+    }
     if (!match && session.waiting && !session.waiting()) {
       closeSession(session,now);
       continue;
@@ -223,8 +258,8 @@ function collectExpired(now: number) {
       closeSession(session, now)?.catch(reportStoreFailure);
       continue;
     }
-    if (match && (!session.ranked || match.state.turn === session.side)) {
-      if (session.ranked) match.allowReconnect(now, session.seen);
+    if (match && (!session.ranked || session.bot || match.state.turn === session.side)) {
+      if (session.ranked && !session.bot) match.allowReconnect(now, session.seen);
       match.expireTurn(now);
       if (!session.bot || now - session.seen < queuePresenceMs) match.playAi(now);
       logBotCompletion(session, now);
@@ -473,15 +508,19 @@ app.post('/api/online/join', route(async (req, res) => {
   sessions.set(token, player);
   if (mode === 'ranked' && profile) {
     player.ranked = { rating: profile.rating, displayName: profile.displayName, penId: penId ?? ONLINE_PEN };
+    if (req.body?.allowPractice === true) {
+      player.publicSearch = { id: randomUUID(), joined: now, level: rankedPracticeLevel(profile.rating) };
+      logQueue('online_queue_entered', player.publicSearch, now);
+    }
     rankedQueue.add(player);
     matchRanked(now)?.catch(reportStoreFailure);
     res.status(201).json({ token });
     return;
   }
-  player.guestSearch = { id: randomUUID(), requestId, joined: now, level: req.body?.level };
+  player.publicSearch = { id: randomUUID(), requestId, joined: now, level: req.body?.level };
   if (requestId) guestRequests.set(requestId, player);
   queue.add(player);
-  logQueue('online_queue_entered', player.guestSearch, now);
+  logQueue('online_queue_entered', player.publicSearch, now);
   pairGuests(now);
   res.status(201).json({ token });
 }));
@@ -502,8 +541,9 @@ async function sendMatchState(session: Session, match: OnlineMatch, side: Online
   const practice = !!(meta && 'practice' in meta && meta.practice);
   const resultReady = state.winner && !includeReplay && !practice;
   if (resultReady) await recordResult(match, now);
-  const ranked = meta && players && session.accountId ? {
-    id: meta.id,
+  const rankedId = meta?.id ?? fallbackMatches.get(match)?.id;
+  const ranked = rankedId && players && session.accountId ? {
+    id: rankedId,
     startsAt: match.startsAt,
     privateGame: privateGames.has(match) || undefined,
     practice: practice || undefined,
@@ -511,7 +551,7 @@ async function sendMatchState(session: Session, match: OnlineMatch, side: Online
       p1: { displayName: players.p1.displayName, rating: players.p1.rating, penId: players.p1.penId, character: players.p1.character },
       p2: { displayName: players.p2.displayName, rating: players.p2.rating, penId: players.p2.penId, character: players.p2.character },
     },
-    result: resultReady ? await competition?.store.rankedResult(meta.id, session.accountId) : undefined,
+    result: resultReady ? await competition?.store.rankedResult(rankedId, session.accountId) : undefined,
   } : undefined;
   const challenge = challengeMatches.get(match);
   const challengeResult = challenge && state.winner && !includeReplay && challengeStore

@@ -4,7 +4,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { Pool, type PoolClient } from 'pg';
 import type { RankedHistoryEntry } from '../src/game/ranking';
 import {
-  applyPurchase, applyRankedResult, applyTournamentResult, newCompetitor, publicRank, rivalAvailable,
+  applyPurchase, applyFallbackRating, applyRankedResult, applyTournamentResult, newCompetitor, publicRank, rivalAvailable,
   type CompetitiveProfile, type Identity, type Leaderboard, type OfflineBackup,
 } from './competition';
 
@@ -130,6 +130,17 @@ export class PostgresCompetitionStore {
       await this.put(client, loser);
       await client.query(`INSERT INTO ${schema}.ranked_history VALUES ($1, $2, $4, $5), ($1, $3, $4, $6)`,
         [matchId, winnerId, loserId, now, winnerEntry, loserEntry]);
+      return true;
+    });
+  }
+
+  async settleFallback(id: string, accountId: string, opponent: string, rating: number, won: boolean, now: number) {
+    return this.transaction(async client => {
+      const [player] = await this.lock(client, accountId);
+      if (!player || !(await this.settle(client, id, 'ranked_fallback', accountId, accountId, now))) return false;
+      const receipt = applyFallbackRating(player, id, opponent, rating, won, now);
+      await this.put(client, player);
+      await client.query(`INSERT INTO ${schema}.ranked_history VALUES ($1, $2, $3, $4)`, [id, accountId, now, receipt]);
       return true;
     });
   }

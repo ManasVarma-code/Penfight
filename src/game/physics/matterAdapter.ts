@@ -134,7 +134,8 @@ export class MatterPhysicsAdapter {
     pen2Spec: PenSpec,
     p2Owner: 'ai' | 'p2',
     desk: DeskSpec,
-    tournament = false
+    tournament = false,
+    angledDuel = false
   ): void {
     Matter.World.clear(this.engine.world, false);
     this.engine.timing.lastDelta = FIXED_DT * 1000;
@@ -148,10 +149,12 @@ export class MatterPhysicsAdapter {
     const cx = (DESK_RECT.left + DESK_RECT.right) / 2;
     const cy = (DESK_RECT.top + DESK_RECT.bottom) / 2;
 
-    // Mirrored stable spawn positions with slight seeded organic angle variance
-    const offsetX = (rng() - 0.5) * (tournament ? 10 : 40);
-    const offsetY = (tournament ? 124 : 128) + (rng() - 0.5) * 16;
-    const tilt = (rng() - 0.5) * (tournament ? 0.11 : 0.26);
+    // A mirrored diagonal start makes a center hit glance across the barrel.
+    // Both players use the same impulse curve throughout the round.
+    const direction = angledDuel && rng() < 0.5 ? -1 : 1;
+    const offsetX = angledDuel ? (rng() - 0.5) * 8 : (rng() - 0.5) * (tournament ? 10 : 40);
+    const offsetY = angledDuel ? 131 + rng() * 10 : (tournament ? 124 : 128) + (rng() - 0.5) * 16;
+    const tilt = angledDuel ? direction * (1.28 + rng() * 0.08) : (rng() - 0.5) * (tournament ? 0.11 : 0.26);
 
     this.pen1 = this.createPenBody(
       'p1',

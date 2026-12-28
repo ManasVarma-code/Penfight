@@ -6,7 +6,7 @@ import {
   REST_HOLD_SECONDS, SUDDEN_DEATH_START_SHOT, TURBO_IMPULSE_MULT, getDeskById, getPenById,
 } from '../src/game/content';
 import {
-  ONLINE_DESK, ONLINE_FRAME_MS, ONLINE_PEN, OPENING_FLICK_MULT,
+  ONLINE_DESK, ONLINE_FRAME_MS, ONLINE_PEN, onlineTurboReady,
   type OnlineFlick, type OnlineMatchState, type OnlineReplay, type OnlineSide,
 } from '../src/game/onlineProtocol';
 import { MatterPhysicsAdapter } from '../src/game/physics/matterAdapter';
@@ -63,8 +63,9 @@ export class OnlineMatch {
     this.desk = getDeskById(onlineBot ? ONLINE_DESK : rival?.deskId ?? ONLINE_DESK);
     this.playerPen = getPenById(rival ? equippedPen : ONLINE_PEN);
     this.rivalPen = rival ? getRivalPen(rival) : getPenById(ONLINE_PEN);
-    this.physics.initializeRound(this.seed, this.playerPen, this.rivalPen, 'p2', this.desk, !!rival && !onlineBot);
+    this.physics.initializeRound(this.seed, this.playerPen, this.rivalPen, 'p2', this.desk, !!rival && !onlineBot, !rival || onlineBot);
     this.state = {
+      duelPhysics: preserveHostedGuestPhysics ? 'guest' : 'standard',
       revision: 0, snapshot: this.physics.snapshot(), score: { p1: 0, p2: 0 },
       surge: { p1: 0, p2: 0 }, turn: 'p1', round: 1, shots: 0, winner: null,
       deadline: now + TURN_MS,
@@ -76,7 +77,7 @@ export class OnlineMatch {
     this.state.turn = this.starter;
     this.state.shots = 0;
     this.physics.initializeRound(this.seed + ++this.roundSeedOffset, this.playerPen, this.rivalPen,
-      'p2', this.desk, !!this.rival && !this.onlineBot);
+      'p2', this.desk, !!this.rival && !this.onlineBot, !this.rival || this.onlineBot);
   }
 
   forfeit(side: OnlineSide, now: number) {
@@ -115,7 +116,7 @@ export class OnlineMatch {
     const suddenDeath = 1 + Math.max(0, Math.min(5, state.shots + 1 - SUDDEN_DEATH_START_SHOT + 1)) * 0.03;
     const plan = planTournamentFlick(
       { ...state.snapshot, p2: { ...state.snapshot.p2, owner: 'ai' } },
-      this.desk, rivalIndex, shotId, state.surge.p2 >= 100 ? TURBO_IMPULSE_MULT : 1, suddenDeath, undefined, this.accuracy
+      this.desk, rivalIndex, shotId, onlineTurboReady(state, 'p2') ? TURBO_IMPULSE_MULT : 1, suddenDeath, undefined, this.accuracy
     );
     let next = plan.next();
     while (!next.done) next = plan.next();
@@ -140,15 +141,14 @@ export class OnlineMatch {
         || (this.replay && now < this.replay.endAt)) return false;
 
     this.playedSides.add(side);
-    const turbo = state.surge[side] >= 100;
+    const turbo = onlineTurboReady(state, side);
     if (turbo) state.surge[side] = 0;
     state.shots++;
     const suddenDeath = 1 + Math.max(0, Math.min(5, state.shots - SUDDEN_DEATH_START_SHOT + 1)) * 0.03;
-    const openingPower = (!this.rival || this.onlineBot) && state.shots === 1 ? OPENING_FLICK_MULT : 1;
     this.physics.submitFlick(
       { ...flick, playerId: side, shotId: String(state.revision + 1) },
       turbo ? TURBO_IMPULSE_MULT : 1,
-      suddenDeath * openingPower
+      suddenDeath
     );
 
     const frames: OnlineReplay['frames'] = [recordFrame(this.physics, [])];

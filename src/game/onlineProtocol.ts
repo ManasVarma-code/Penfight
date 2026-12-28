@@ -8,7 +8,7 @@ export type OnlineFlick = Pick<FlickCommand, 'aimRadians' | 'gripOffset01' | 'no
 
 export const ONLINE_DESK = 'school_oak';
 export const ONLINE_PEN = 'classic_ballpoint';
-export const OPENING_FLICK_MULT = 0.52;
+export const LEGACY_OPENING_FLICK_MULT = 0.52;
 export const ONLINE_FRAME_MS = 1000 / 30;
 
 export interface OnlineReplay {
@@ -20,6 +20,7 @@ export interface OnlineReplay {
 }
 
 export interface OnlineMatchState {
+  duelPhysics?: 'standard' | 'guest';
   revision: number;
   snapshot: PhysicsSnapshot;
   score: Record<OnlineSide, number>;
@@ -29,6 +30,11 @@ export interface OnlineMatchState {
   shots: number;
   winner: OnlineSide | null;
   deadline: number;
+}
+
+// Bank carried charge until each side has had a regular turn.
+export function onlineTurboReady(state: OnlineMatchState, side: OnlineSide): boolean {
+  return state.surge[side] >= 100 && (!state.duelPhysics || state.shots >= 2);
 }
 
 export type OnlineStatus =

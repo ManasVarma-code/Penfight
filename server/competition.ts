@@ -75,6 +75,14 @@ export function applyRankedResult(winner: CompetitiveProfile, loser: Competitive
   return { winnerEntry, loserEntry };
 }
 
+export function applyFallbackRating(player: CompetitiveProfile, id: string, opponent: string, opponentRating: number, won: boolean, at: number): RankedHistoryEntry {
+  const before = player.rating;
+  // Smaller rating swings for fallback matches. Human wins still drive unlocks.
+  player.rating = Math.max(100, before + (won ? 8 : -8));
+  player.peakRating = Math.max(player.peakRating, player.rating);
+  return { id, at, won, completed: true, opponent, opponentRating, before, after: player.rating, auraIneligible: true };
+}
+
 export function rivalAvailable(player: CompetitiveProfile | undefined, index: number) {
   return !!player && Number.isInteger(index) && !!TOURNAMENT_LADDER[index]
     && (index === 0 || player.defeated.includes(index - 1));
@@ -250,6 +258,16 @@ export class CompetitionStore {
       const insert = this.db.prepare('INSERT INTO ranked_history VALUES (?, ?, ?, ?)');
             insert.run(matchId, winnerId, now, JSON.stringify(winnerEntry));
       insert.run(matchId, loserId, now, JSON.stringify(loserEntry));
+    });
+  }
+
+  settleFallback(id: string, accountId: string, opponent: string, rating: number, won: boolean, now: number): boolean {
+    return this.once(id, 'ranked_fallback', accountId, accountId, now, () => {
+      const player = this.get(accountId);
+      if (!player) return;
+      const receipt = applyFallbackRating(player, id, opponent, rating, won, now);
+      this.put(player);
+      this.db.prepare('INSERT INTO ranked_history VALUES (?, ?, ?, ?)').run(id, accountId, now, JSON.stringify(receipt));
     });
   }
 

@@ -28,11 +28,13 @@ export interface RankedHistoryEntry {
   completed: boolean;
   opponent: string;
   opponentRating: number;
+  auraIneligible?: boolean;
   before: number;
   after: number;
 }
 
 export function rankedAuraPoints(result: RankedHistoryEntry): number {
+  if (result.auraIneligible) return 0;
   if (!result.completed) return result.won ? 150 : 0;
   return result.won ? 500 : 100;
 }
